@@ -1,101 +1,125 @@
 # SyncClip
 
-SyncClip 是一款 Windows x64 局域网剪贴板工具。实际用法见[使用说明](./使用说明.txt)。[产品方案](./SyncClip-桌面端产品方案.md)保留了交互目标和后续验收项。
+[简体中文](#简体中文) · [English](#english) · [Build & test](#build-and-test)
 
-## 使用桌面版
+在一台 Windows 电脑上复制，在同一局域网的另一台电脑上粘贴。文字和截图随记录同步，文件按需传输。
 
-解压发布包，在每台电脑启动 `syncclip.exe`。首次运行建立个人群组。用另一台电脑显示的四位码申请加入，双方核对设备与验证码，邀请端确认。
+Copy on one Windows PC and paste on another over your LAN. Text and screenshots travel with each entry. Files transfer on demand.
 
-**程序运行期间，本机新复制的内容会自动记入历史并分享给同组设备。** 收起到托盘仍会监听，敏感内容也可能共享。要停止监听，请从托盘菜单或设置中退出程序。
+## 简体中文
 
-「自动同步到系统剪贴板」只控制本机收到新记录时能否直接粘贴。每台电脑独立设置，默认关闭。开机自启也默认关闭。
+SyncClip 是用 Rust 编写的 Windows x64 托盘应用。设备直接通过局域网通信，无需账号或中转服务器。你可以在面板里搜索群组记录，也可以让其他设备刚复制的内容直接出现在本机系统剪贴板中。
 
-- **关闭时**，其他设备的新记录仍出现在面板中，本机系统剪贴板保持原样。点记录上的「复制」或「复制引用」后即可粘贴。
-- **开启时**，其他设备下一次复制后，本机可直接粘贴。发送端无需开启。打开开关不会把已有记录写入系统剪贴板。
+> [!IMPORTANT]
+> **程序运行时，本机新复制的内容会自动共享给同组设备。** 关闭「自动同步到系统剪贴板」只影响本机接收方式。密码等敏感内容也可能被共享，请只加入可信群组。关闭窗口后程序仍在托盘运行，选择「退出 SyncClip」可停止监听。
 
-两种模式都可以把文件拖入面板分享，或提前「拉取」远程文件。拉取只填充缓存，不改变当前剪贴板。
+### 连接两台电脑
 
-## 记录、传输与存储
+1. 按[构建说明](#build-and-test)生成 `syncclip.exe`，将它放到两台电脑各自的可写目录并运行。首次启动时，每台电脑都有自己的群组。
+2. 在电脑 A 查看「本机邀请码」。在电脑 B 点击「加入群组」，输入 A 显示的 4 位数字，点击「请求加入」。核对两端的设备名称和验证码，在 A 上同意。B 成功加入后会退出原群组。
+3. 在 A 复制一段文字，打开 B 的托盘面板，找到这条记录并点击「复制」。此时可在 B 的任意文本编辑器中粘贴。
+4. 如果希望以后直接按 **Ctrl+V**，在 B 的「设置」里开启「自动同步到系统剪贴板」。如果希望双向直接粘贴，两台都开启。
 
-- 文字保留原文，截图同步 PNG，图片文件仍按文件处理。多文件保留一条记录，按项控制拉取。
-- 每个文件版本共用一个拉取任务。未缓存时显示「复制引用」，完成后原位切换为「复制」。程序在可执行文件旁的 `Files` 目录保存校验后的文件，按内容摘要分目录。目录不可写时会提示并回退到用户数据目录。
-- 传输支持暂停、继续、取消、短暂断连重试和重启后按偏移恢复。托盘和传输框控制同一任务。关闭窗口收起到托盘，再次启动会唤醒原面板。设置或托盘菜单可以彻底退出。
-- 清空针对本机。未完成的接收任务可选保留或取消。清空本机源记录后不再接受相应的新文件读取，其他设备未完成的拉取可能因此中断。已粘贴到其他位置的文件保留。
-- 配对使用 SPAKE2，每台邀请设备的四位码独立刷新。组内连接使用 AES-GCM。发现使用 IPv4 UDP 47865，数据连接使用动态 TCP 端口。自动发现不可用时，在加入窗口填写邀请端成员页的 IPv4 地址和端口。
-- 只在可信设备之间使用。已批准成员共享组密钥。历史记录、设备身份和组凭据保存在 `%LOCALAPPDATA%\SyncClip`，本机记录包含明文及本机源路径。不要复制此目录给其他设备。应用尊重支持的禁止同步和禁止留史标记，未标记的内容仍可能包含敏感信息。
+每台设备独立设置，默认关闭。开启时不会把已有历史或离线补齐的记录写入系统剪贴板。
 
-## 构建和分发
-
-在项目根目录使用 Windows MSVC Rust 工具链。运行 `cargo run --locked --release --bin syncclip` 启动桌面版，或使用 PowerShell 7 运行 `./package.ps1`。发布脚本只打包程序及使用说明，排除源码、历史记录、设备密钥和缓存。
-
-| 产物 | 位置 |
-| --- | --- |
-| Windows 程序 | `target/release/syncclip.exe` |
-| 可分发压缩包 | `dist/SyncClip-Windows-x64.zip` |
-| 开发验证工具 | `cargo run --locked --example transfer_probe` |
-
-## 已验证范围
-
-自动同步开关的回归测试使用两个本机桌面引擎，通过回环 TCP 配对，使用内存中的测试剪贴板记录写入。测试覆盖仅一端开启时双向共享、手动取用文本和文件引用、文件准备期间切换开关、重启保留设置，以及离线补齐不覆盖本机内容。界面测试覆盖两种模式下的搜索框粘贴、拖入文件和设置操作。
-
-1. 本机使用独立的两至三个实例，通过实际回环 TCP 连接验证配对、入组确认、拒绝、过期码、离组、记录同步、离线补齐、断网重连和组隔离。桌面集成测试覆盖从文件元数据、OLE 读取、暂停继续到离线缓存、重启和清空后保留副本。
-2. 在 Windows 实际启动桌面版并检查成员、加入、设置、默认开关、关闭到托盘和重复启动唤醒。多网卡场景从虚拟默认路由切换到局域网地址。
-3. 在资源管理器中使用真实 Ctrl+V。验证程序复用桌面版的 `Clipboard`、`IDataObject`、`IStream` 和共享任务，以本机限速生成的数据替代远端设备。首次粘贴前进度为零，从原生弹窗在 17% 暂停、托盘继续，再从托盘在 42% 暂停，两处均显示 7,077,888 字节。恢复完成后，同一引用分别粘贴到两个空目录。每份 16,777,216 字节，SHA-256 均为 `BA29BC6E972E5C2870FD5470D9FA02766B4C51EBFFF88982F8452C61EC655292`。
-
-## 当前边界
-
-- 实际两台物理电脑、跨路由网络和登录后的开机自启尚未联合验证。网络测试仅在本机回环进行，第三方程序是否接收虚拟文件取决于该程序。
-- 支持普通文件，不支持文件夹。单条至多 128 个文件，同批同名文件需分开分享。记录包上限 30 MiB，包括截图或文件信息及缩略图，文件正文走分块传输。首次分享需通读源文件计算 SHA-256。大文件缓存启动时会重新核验，可能延长启动时间。
-- 缓存完成表示本机文件可用，目标应用能否写出副本需独立判断。资源管理器以外的应用可能提前读取、另行弹窗或仅支持本地路径。必要时先拉取再复制。
-
-## 开发验证工具
-
-运行 `cargo run --locked --example transfer_probe`，或打开构建好的 `target\release\examples\transfer_probe.exe`。启动只显示一条 16 MiB 的测试记录，不读取或替换剪贴板。程序用本机生成的字节模拟限速来源。选择一个入口后，点窗口右上角的关闭按钮可收起面板，单击托盘图标可重新打开。点「退出验证」结束本轮测试。
-
-| 测试入口 | 行为 | 对系统剪贴板的影响 |
+| 仅电脑 B 开启自动同步 | 电脑 A | 电脑 B |
 | --- | --- | --- |
-| 手动拉取 | 通过文件流填充本地缓存 | 无 |
-| 系统写入 | 通过 [Windows 文件夹接收接口](./crates/syncclip-windows/examples/transfer_probe/shell_drop.rs) 把虚拟文件写入新建的空临时目录，另行逐字节校验输出 | 无 |
-| 复制引用 | 确认后发布虚拟文件「项目素材.bin」，供资源管理器或其他应用粘贴 | **替换当前内容，原内容不会恢复** |
+| A 复制文字 | 正常本机复制 | 收到记录，可直接粘贴 |
+| B 复制文件 | 收到记录，本机剪贴板保持原样 | 正常本机复制 |
 
-也可在 Cargo 命令后追加 `-- --pull`、`-- --shell-drop` 或 `-- --clipboard` 直接进入对应模式。命令行指定 `--clipboard` 就会直接替换系统剪贴板。退出时仅在仍拥有该剪贴板内容时解除引用，保留用户后来复制的新内容。验证程序退出时释放临时缓存与「系统写入」的临时目标。用户通过粘贴自行保存的文件仍然保留。正式产品的缓存策略见产品方案。
+### 文件什么时候开始传输
 
-### 已在本机验证
+复制文件时，其他设备先收到文件名、大小、SHA-256 摘要和可用的缩略图。来源电脑需要先读取文件计算摘要，大文件可能稍后才出现在列表里。请在拉取完成前保留原文件，并保持来源设备在线。
 
-- 在「系统写入」中，Windows 文件夹接收虚拟文件时只出现一个传输框。原生框在 23% 暂停，托盘显示已暂停。托盘继续后进度增长。在 37% 从托盘暂停，两处同时显示 6,356,992 字节。从暂停窗口继续后，16,777,216 字节全部写出并通过校验。
-- 分别从原生框取消，以及原生框暂停后从托盘取消，传输窗口均关闭，托盘显示「已取消」。自动化测试另行覆盖取消后重新粘贴、旧流和旧取消回执失效、暂停时重复请求、重复输出复用缓存。
-- 「手动拉取」也通过了交叉暂停、继续与取消验证。缓存就绪后传输控件收起。进度按本机已接收的字节计算，缓存完成与目标落盘分别判断。
+| 操作 | 结果 |
+| --- | --- |
+| 复制引用 | 将尚未缓存的文件放入系统剪贴板，目标应用读取时才开始拉取 |
+| 拉取 | 提前缓存文件，保留当前系统剪贴板内容 |
+| 复制 | 文件已缓存，直接复用本地副本。文字可复制全文或选区，截图按原图复制 |
 
-### 为什么只有一个任务
+同一文件版本的手动拉取和粘贴共用一个任务。可从托盘面板或传输窗口查看进度、暂停、继续或取消。短暂断网后会重试，手动暂停的任务会保持暂停。缓存完成后，「复制引用」原位变为「复制」。只接受本地文件路径的应用可先拉取再复制。
 
-三个入口都使用相同的 `Session` 逻辑，记录和进度窗口只读取状态、提交命令。发布引用、枚举格式、打开流都不会预取文件。发生实际读取才开始拉取。已有缓存直接供给目标，用户暂停后重复请求不触发继续，取消后要有新请求才会重新拉取。
+### 连接、存储与限制
 
-本机对照测试中，给虚拟文件设置 [FD_PROGRESSUI](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/ns-shlobj_core-filedescriptorw) 会让文件夹弹出只能取消的进度框。原型省略此标记，在传输开始时通过 [IOperationsProgressDialog](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ioperationsprogressdialog) 创建一个能暂停的 Windows 原生框。原生框主动暂停时保留它。托盘主动暂停时，Shell 没有直接设置暂停按钮的接口，因此暂时换成 SyncClip 的 Win32 暂停窗口，显示相同的进度、继续和取消。恢复时重新显示原生框，底层任务和文件流保持不变。
+- **找不到设备时**，在邀请端的「成员」中查看 IPv4 地址和端口，填入加入窗口的可选地址栏。自动发现使用 UDP `47865`，数据传输使用动态 TCP 端口。邀请码在 10 分钟后或接受申请后刷新。
+- **设备配对**使用 SPAKE2，组内通信使用 AES-256-GCM。获准的成员共享组密钥。本机历史、身份和群组凭据保存在 `%LOCALAPPDATA%\SyncClip`，记录可能包含明文和源文件路径。请勿分发该目录。
+- **文件缓存**默认存放在程序旁的 `Files` 目录。目录不可写时会改用本机用户数据目录。在「设置 → 打开接收目录」可查看实际位置。「清空剪贴板」清理本机记录和受管缓存，未完成任务可选保留或取消。原文件及已粘贴到其他目录的副本会保留。来源端清空记录可能中断其他设备尚未完成的拉取。
+- 每条记录最多支持 **128 个普通文件**。同批重名文件请分开复制，文件夹请先打包。文字、PNG 截图或文件信息及缩略图所在的单条记录上限为 30 MiB，文件正文分块传输，不受此限制。
 
-### 如何复测资源管理器 Ctrl+V
+[使用说明](./使用说明.txt) · [桌面端产品方案](./SyncClip-桌面端产品方案.md) · [Windows 传输验证与实现说明](./docs/windows-verification.md)
 
-「系统写入」直接调用文件夹的 `IDropTarget`。验证系统剪贴板请使用「复制引用」。选「复制引用」并确认后，在空目录粘贴。检查是否只出现一个进度框、交叉控制、取消后重新粘贴、再次粘贴是否复用缓存，以及中途复制其他内容后退出是否保留新内容。
+## English
 
-其他目标应用可能自行显示界面或提前请求内容。程序无法接管其他进程已有的窗口。数据源依照 [IStream 读取请求](https://learn.microsoft.com/en-us/windows/win32/api/objidl/nf-objidl-isequentialstream-read)供给字节，不能仅凭停读推断暂停。协商使用 [IDataObjectAsyncCapability](https://learn.microsoft.com/en-us/windows/win32/api/shldisp/nn-shldisp-idataobjectasynccapability) 的目标可以在结束时报告取消。
+SyncClip is a Rust system tray app for Windows x64. Your PCs communicate directly over the local network without an account or relay server. Search the group's clipboard history, or let a receiving PC put new entries straight onto its Windows clipboard. The desktop interface currently uses Simplified Chinese.
 
-## 复现验证
+> [!IMPORTANT]
+> **While SyncClip is running, it automatically shares new local copies with the group.** Turning off automatic clipboard updates only changes how this PC receives entries. Sensitive text such as passwords may still be shared. Pair only with trusted devices. Closing the window keeps the app running in the tray. Choose **退出 SyncClip** (Quit) to stop monitoring.
 
-在项目根目录使用 Rust 稳定版和 Windows MSVC 工具链运行。已在本机 Rust 1.100.1、x86_64-pc-windows-msvc 下通过。
+### Connect two PCs
+
+1. [Build the app](#build-and-test). Place `syncclip.exe` in a writable folder on each PC and run it. Each PC starts in its own group.
+2. Find the four-digit invitation code (**本机邀请码**) on PC A. On PC B, choose **加入群组** (Join group) and enter the code. Select **请求加入** (Request to join). Check the device names and matching verification digits, then approve the request on A. B leaves its previous group once pairing succeeds.
+3. Copy some text on A. Open SyncClip from the tray on B, find the entry and click **复制** (Copy). Paste into a text editor on B.
+4. To paste directly with **Ctrl+V** next time, enable **设置 → 自动同步到系统剪贴板** (Settings → Automatically update the system clipboard) on B. Enable it on both PCs for direct paste in both directions.
+
+Each PC controls its own setting. It defaults to off. Only new, live entries update the system clipboard. Older entries stay in history, including those received after reconnecting.
+
+| Only B has automatic updates enabled | PC A | PC B |
+| --- | --- | --- |
+| A copies text | Copies locally as usual | Receives the entry, ready to paste |
+| B copies a file | Receives the entry and keeps its current clipboard | Copies locally as usual |
+
+### When files transfer
+
+Other PCs first receive the file name, size, SHA-256 digest and a thumbnail when available. Large files may take a moment to appear while the sender computes the digest. Keep the source PC online and the original file in place until the transfer finishes.
+
+| Action | Result |
+| --- | --- |
+| 复制引用 · Copy reference | Places a virtual file on the clipboard. The transfer starts when the destination app reads it. |
+| 拉取 · Fetch | Downloads the file into the cache and leaves the current clipboard unchanged. |
+| 复制 · Copy | Reuses a cached file, copies all or part of a text entry, or copies a full-resolution screenshot. |
+
+Fetching and pasting the same file version share one transfer. View progress, pause, resume or cancel from the tray panel or transfer window. SyncClip retries after brief network interruptions and respects manual pauses. **Copy reference** changes to **Copy** when the file is cached. For apps that require a local path, fetch first and then copy.
+
+### Connectivity, storage and limits
+
+- **Device discovery** uses IPv4 UDP port `47865`. Data travels over a dynamic TCP port. If discovery fails, open **成员** (Members) on the inviting PC and enter its IPv4 address and port in the optional address field on the joining PC. Codes refresh after ten minutes or an accepted request.
+- **Device pairing** uses SPAKE2. Group traffic uses AES-256-GCM, and approved members share a group key. Local history, device identity and group credentials live in `%LOCALAPPDATA%\SyncClip`. History can contain plaintext and local file paths. Keep that directory private.
+- **Cached files** go into `Files` beside the executable, with a fallback to local app data if the folder is read-only. Open **设置 → 打开接收目录** to see the active folder. **清空剪贴板** (Clear clipboard) clears local history and managed cache files. You can keep or cancel unfinished transfers. Originals and copies pasted elsewhere remain intact. Clearing a source entry can interrupt an unfinished fetch on another PC.
+- Each entry supports up to **128 regular files**. Send files with identical names separately and archive folders first. The 30 MiB entry limit applies to text, PNG screenshots or file metadata with thumbnails. File contents transfer separately in chunks.
+
+## Build and test
+
+在 Windows x64 上安装 Rust 稳定版 MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。以下命令在仓库根目录运行。
+
+On Windows x64, install stable Rust with the MSVC toolchain, the Visual Studio C++ Build Tools and the Windows SDK. Run these commands from the repository root.
 
 ```powershell
-cargo run --locked --example loopback
+cargo build --locked --release --bin syncclip
+.\target\release\syncclip.exe
+```
+
+用 PowerShell 7 运行打包脚本，生成 `dist/SyncClip-Windows-x64.zip`。压缩包仅含可执行文件和中文使用说明。
+
+Run the packaging script in PowerShell 7 to create `dist/SyncClip-Windows-x64.zip`. The archive contains the executable and a Simplified Chinese user guide.
+
+```powershell
+.\package.ps1
+```
+
+### 验证 · Verification
+
+```powershell
 cargo test --locked --workspace --all-targets
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo run --locked --example loopback
 ```
 
-依赖已缓存时可给 Cargo 命令加 `--offline`。loopback 示例只使用本机回环地址、临时目录和生成的 1 MiB 数据。第一条 TCP 连接传输一半后关闭，第二条连接按偏移量补齐。来源断开后从缓存生成两个独立文件，清空缓存后再次校验输出。退出时清除演示临时目录。自动化测试不读取或改写当前系统剪贴板。
+网络测试在本机通过回环 TCP 运行。资源管理器粘贴使用本机生成的测试文件验证。两台实体电脑之间的传输和登录自启仍待实测。
 
-## 代码边界
+Network tests use loopback TCP on one machine. File Explorer paste was tested with a locally generated file. Transfers between two physical PCs and launch at Windows sign-in still need verification.
 
-- [syncclip-core](./crates/syncclip-core/src/transfers.rs) 负责同一文件版本的唯一拉取任务。面板与系统粘贴共用 `request`。只有收到 `Access::Read` 时才发起对应的数据读取。已有任务返回 `Pending`，完整缓存返回 `Local`。只有手动暂停的任务响应 `resume`，只有等待来源的任务响应 `reconnected`。
-- [磁盘缓存](./crates/syncclip-core/src/cache.rs) 以 SHA-256 标识内容，断点由临时文件长度确定。完整校验通过后才发布为可用缓存。文件内容与用户粘贴位置独立。一个运行实例应持有一个 `Transfers`，不要在窗口或剪贴板回调中重复创建。
-- [Session](./crates/syncclip-core/src/session.rs) 提供进度快照、共享控制和按需读取。每份测试文件创建一次，进度框、托盘和每个粘贴流使用同一份句柄。短暂断连时重试当前偏移量，暂停和取消可打断重试等待。
-- [syncclip-windows](./crates/syncclip-windows/src/lib.rs) 提供单文件的 Shell 描述符、IDataObject、IStream 和 Windows 原生进度框。[传输验证程序](./crates/syncclip-windows/examples/transfer_probe/probe.rs) 让托盘消息和文件读取分别运行在独立线程。
-- [局域网](./crates/syncclip-core/src/lan.rs) 负责发现、配对、加密连接、离线队列和按摘要读取分块。
-- [系统剪贴板](./crates/syncclip-windows/src/clipboard.rs) 负责系统格式、异步文件引用和自写入抑制。[桌面程序](./crates/syncclip-windows/src/desktop/app.rs) 协调记录、群组、传输和设置，[文件任务](./crates/syncclip-windows/src/desktop/jobs.rs) 按摘要共享会话。
+- [`syncclip-core`](./crates/syncclip-core/src) — 局域网配对、传输和缓存 · LAN pairing, transfers and cache
+- [`syncclip-windows`](./crates/syncclip-windows/src) — 系统剪贴板、虚拟文件和托盘界面 · Windows clipboard, virtual files and tray UI
+- [Windows 验证指南](./docs/windows-verification.md) — 复测传输和资源管理器粘贴 · Transfer and File Explorer test procedures in Chinese
