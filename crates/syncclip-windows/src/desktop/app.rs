@@ -70,21 +70,48 @@ struct Input {
     group: String,
     at: i64,
     revision: u64,
-    manual: bool,
 }
 struct Ready {
     result: io::Result<Record>,
     revision: u64,
-    manual: bool,
 }
-struct Engine {
+
+// The receiving device chooses when to write to its OS clipboard. Local
+// captures arrive on a separate channel regardless of this setting.
+trait ClipboardTarget {
+    fn sequence(&self) -> u32;
+    fn write(&mut self, output: Output, expected: Option<u32>) -> io::Result<()>;
+    fn cancel_auto_writes(&mut self);
+    fn clear(&self) -> io::Result<()>;
+    fn shutdown(&self) -> io::Result<()>;
+}
+
+impl ClipboardTarget for Clipboard {
+    fn sequence(&self) -> u32 {
+        Clipboard::sequence()
+    }
+    fn write(&mut self, output: Output, expected: Option<u32>) -> io::Result<()> {
+        Clipboard::write(self, output, expected)
+    }
+    fn cancel_auto_writes(&mut self) {
+        Clipboard::cancel_auto_writes(self)
+    }
+    fn clear(&self) -> io::Result<()> {
+        Clipboard::clear(self)
+    }
+    fn shutdown(&self) -> io::Result<()> {
+        Clipboard::shutdown(self)
+    }
+}
+
+struct Engine<C = Clipboard> {
     dir: PathBuf,
     sources: Sources,
     history: History,
     entries: Vec<Entry>,
     net: Network,
     lan: Receiver<LanEvent>,
-    clip: Clipboard,
+    clip: C,
     captures: Receiver<ClipEvent>,
     prepare: Sender<Input>,
     prepared: Receiver<Ready>,
@@ -154,6 +181,24 @@ fn output(entry: &Entry, jobs: &mut Jobs, selected: Option<String>) -> io::Resul
 }
 impl Engine {
     fn open(dir: PathBuf, cache: PathBuf) -> io::Result<Self> {
+        let sources = Sources::default();
+        let serve = sources.clone();
+        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
+        let network = Network::start(&dir.join("network"), name, move |group, key, pos, out| {
+            serve.read(group, key, pos, out)
+        })?;
+        Self::with_services(dir, cache, sources, network, Clipboard::start()?)
+    }
+}
+
+impl<C: ClipboardTarget> Engine<C> {
+    fn with_services(
+        dir: PathBuf,
+        cache: PathBuf,
+        sources: Sources,
+        (net, lan): (Network, Receiver<LanEvent>),
+        (clip, captures): (C, Receiver<ClipEvent>),
+    ) -> io::Result<Self> {
         let cache = if readable_cache(&cache).is_ok() {
             cache
         } else {
@@ -161,16 +206,10 @@ impl Engine {
             readable_cache(&other)?;
             other
         };
-        let enabled = fs::read(dir.join("integration")).is_ok_and(|data| data == b"on");
-        let sources = Sources::default();
+        // Keep the existing preference across upgrades. It now gates writes only.
+        let auto_apply = fs::read(dir.join("integration")).is_ok_and(|data| data == b"on");
         let history = History::open(&dir)?;
         let (past, rejected) = history.load()?;
-        let serve = sources.clone();
-        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
-        let (net, lan) =
-            Network::start(&dir.join("network"), name, move |group, key, pos, out| {
-                serve.read(group, key, pos, out)
-            })?;
         let snapshot = net.snapshot();
         let mut jobs = Jobs::new(cache.clone(), net.clone(), snapshot.group.clone());
         let mut entries = Vec::with_capacity(past.len());
@@ -194,7 +233,6 @@ impl Engine {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let restore = jobs.restore(&running);
-        let (clip, captures) = Clipboard::start(enabled)?;
         let (prepare, input) = mpsc::channel::<Input>();
         let (ready, prepared) = mpsc::channel();
         let id = snapshot.id;
@@ -218,7 +256,6 @@ impl Engine {
                         .send(Ready {
                             result,
                             revision: i.revision,
-                            manual: i.manual,
                         })
                         .is_err()
                     {
@@ -241,7 +278,7 @@ impl Engine {
             jobs,
             running,
             view: View {
-                enabled,
+                auto_apply,
                 group: snapshot.group,
                 ..Default::default()
             },
@@ -268,7 +305,7 @@ impl Engine {
         self.view.notice = Some((self.notice_id, msg.into()));
         self.dirty = true;
     }
-    fn queue(&mut self, content: Content, manual: bool) -> io::Result<()> {
+    fn queue(&mut self, content: Content) -> io::Result<()> {
         self.last_local = Some(Instant::now());
         if matches!(content, Content::Files(_)) {
             self.notice("正在核对文件并生成分享记录");
@@ -276,7 +313,6 @@ impl Engine {
         self.prepare
             .send(Input {
                 content,
-                manual,
                 group: self.view.group.clone(),
                 at: Utc::now().timestamp_millis(),
                 revision: self.revision,
@@ -304,7 +340,7 @@ impl Engine {
         Ok(Some(id))
     }
     fn publish(&mut self, item: Ready) -> io::Result<()> {
-        if item.revision != self.revision || (!item.manual && !self.view.enabled) {
+        if item.revision != self.revision {
             return Ok(());
         }
         let r = item.result?;
@@ -315,7 +351,7 @@ impl Engine {
         let is_file = !r.message.files().is_empty();
         if self.insert(r)?.is_some() {
             self.net.send_to_group(&self.view.group, data)?;
-            if is_file || item.manual {
+            if is_file {
                 self.notice("已加入本机记录，已提交群组同步");
             }
         }
@@ -358,7 +394,7 @@ impl Engine {
                 if group != self.view.group {
                     return Ok(());
                 }
-                let sequence = Clipboard::sequence();
+                let expected = (live && self.view.auto_apply).then(|| self.clip.sequence());
                 let mut message = Message::decode(&data)?;
                 // Use reception time for live traffic. Clock skew on another
                 // computer must not put an item above all future local copies.
@@ -375,9 +411,7 @@ impl Engine {
                     local: false,
                 };
                 let id = self.insert(record)?;
-                if let Some(id) = id
-                    && live
-                    && self.view.enabled
+                if let (Some(id), Some(sequence)) = (id, expected)
                     && self
                         .last_local
                         .is_none_or(|at| at.elapsed() > Duration::from_millis(450))
@@ -408,6 +442,7 @@ impl Engine {
             }
             LanEvent::Joined => {
                 let group = self.net.snapshot().group;
+                self.clip.cancel_auto_writes();
                 self.revision += 1;
                 self.jobs.switch(&group);
                 self.sources.clear();
@@ -438,8 +473,7 @@ impl Engine {
     fn action(&mut self, a: Action) -> io::Result<()> {
         match a {
             Action::Exit => {}
-            Action::Share => self.clip.share()?,
-            Action::ShareFiles(paths) => self.queue(Content::Files(paths), true)?,
+            Action::ShareFiles(paths) => self.queue(Content::Files(paths))?,
             Action::Copy(id, selection) => self.write(id, selection, None)?,
             Action::Transfer(id, index, command) => {
                 let entry = self
@@ -458,18 +492,20 @@ impl Engine {
                     .ok_or(io::ErrorKind::NotFound)?;
                 self.jobs.control(&file.digest, command)?;
             }
-            Action::Integrate(value) => {
-                if self.view.enabled != value {
+            Action::SetAutoApply(value) => {
+                if self.view.auto_apply != value {
                     atomic(
                         &self.dir.join("integration"),
                         if value { b"on" } else { b"off" },
                     )?;
-                    self.clip.set_enabled(value)?;
-                    self.view.enabled = value;
+                    if !value {
+                        self.clip.cancel_auto_writes();
+                    }
+                    self.view.auto_apply = value;
                     self.notice(if value {
-                        "已接入系统剪贴板，从下一次复制开始同步"
+                        "其他设备新复制的内容将自动写入本机剪贴板"
                     } else {
-                        "已停止自动读写系统剪贴板"
+                        "已关闭自动写入，本机复制的内容仍会共享给群组"
                     });
                 }
             }
@@ -496,6 +532,7 @@ impl Engine {
         Ok(())
     }
     fn clear(&mut self, keep_active: bool) -> io::Result<()> {
+        self.clip.cancel_auto_writes();
         self.revision += 1;
         let mut retained = HashSet::new();
         if keep_active {
@@ -570,10 +607,7 @@ impl Engine {
                 break;
             };
             match event {
-                ClipEvent::Captured {
-                    content, manual, ..
-                } if manual || self.view.enabled => self.queue(content, manual)?,
-                ClipEvent::Captured { .. } => (),
+                ClipEvent::Captured(content) => self.queue(content)?,
                 ClipEvent::Error(e) => self.notice(e),
             }
         }
@@ -669,6 +703,7 @@ impl Engine {
     }
 
     fn stop(&mut self) {
+        self.clip.cancel_auto_writes();
         self.jobs.suspend();
         let _ = self.clip.shutdown();
         self.net.shutdown();

@@ -7,7 +7,10 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::{
+        Arc, Weak,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     thread,
     time::Duration,
 };
@@ -66,33 +69,52 @@ pub enum Output {
 
 #[derive(Debug)]
 pub enum Event {
-    Captured {
-        content: Content,
-        sequence: u32,
-        manual: bool,
-    },
+    Captured(Content),
     Error(String),
 }
 
+// An automatic write may still be rendering a PNG or waiting for another
+// application to release the clipboard when the user switches modes.
+struct AutomaticWrite {
+    sequence: u32,
+    permit: Weak<()>,
+}
+
+impl AutomaticWrite {
+    fn cancelled(&self) -> bool {
+        self.permit.strong_count() == 0
+    }
+}
+
 enum Command {
-    Enabled(bool, u32),
-    Share(u32),
-    Write(Output, Option<u32>),
+    Write(Output, Option<AutomaticWrite>),
     Clear,
     Stop(Sender<()>),
 }
 
-#[derive(Clone)]
-pub struct Clipboard(Sender<Command>);
+pub struct Clipboard {
+    tx: Sender<Command>,
+    auto_writes: Arc<()>,
+}
 
 impl Clipboard {
-    pub fn start(enabled: bool) -> io::Result<(Self, Receiver<Event>)> {
+    /// Always observe new external copies, starting at the current sequence.
+    pub fn start() -> io::Result<(Self, Receiver<Event>)> {
+        Self::open(true)
+    }
+
+    /// The isolated transfer probe must never capture user content.
+    pub fn write_only() -> io::Result<(Self, Receiver<Event>)> {
+        Self::open(false)
+    }
+
+    fn open(listen: bool) -> io::Result<(Self, Receiver<Event>)> {
         let (tx, rx) = mpsc::channel();
         let (events, incoming) = mpsc::channel();
         let (started, result) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("SyncClip clipboard STA".into())
-            .spawn(move || match Bridge::new(enabled) {
+            .spawn(move || match Bridge::new(listen) {
                 Ok(mut bridge) => {
                     if started.send(Ok(())).is_ok() {
                         let stop = bridge.run(rx, &events);
@@ -110,7 +132,13 @@ impl Clipboard {
                 }
             })?;
         result.recv().map_err(|_| disconnected())??;
-        Ok((Self(tx), incoming))
+        Ok((
+            Self {
+                tx,
+                auto_writes: Arc::new(()),
+            },
+            incoming,
+        ))
     }
 
     pub fn sequence() -> u32 {
@@ -119,21 +147,23 @@ impl Clipboard {
     }
 
     fn submit(&self, command: Command) -> io::Result<()> {
-        self.0.send(command).map_err(|_| disconnected())
+        self.tx.send(command).map_err(|_| disconnected())
     }
 
-    pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
-        self.submit(Command::Enabled(enabled, Self::sequence()))
-    }
-
-    pub fn share(&self) -> io::Result<()> {
-        self.submit(Command::Share(Self::sequence()))
+    /// Invalidate queued automatic writes without resetting the listener or
+    /// disturbing an explicit copy, a published reference or a running paste.
+    pub fn cancel_auto_writes(&mut self) {
+        self.auto_writes = Arc::new(());
     }
 
     /// Supply the sequence observed when accepting a remote record. Any newer
     /// local copy takes precedence, even if rendering a large image took time.
     pub fn write(&self, output: Output, expected: Option<u32>) -> io::Result<()> {
-        self.submit(Command::Write(output, expected))
+        let automatic = expected.map(|sequence| AutomaticWrite {
+            sequence,
+            permit: Arc::downgrade(&self.auto_writes),
+        });
+        self.submit(Command::Write(output, automatic))
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -198,7 +228,7 @@ impl Drop for Apartment {
 struct Bridge {
     hwnd: HWND,
     formats: Formats,
-    enabled: bool,
+    listen: bool,
     seen: u32,
     last_automatic: Option<u32>,
     current: Option<IDataObject>,
@@ -209,14 +239,16 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         // SAFETY: window was created on this STA, before its message loop.
         unsafe {
-            RemoveClipboardFormatListener(self.hwnd);
+            if self.listen {
+                RemoveClipboardFormatListener(self.hwnd);
+            }
             DestroyWindow(self.hwnd);
         }
     }
 }
 
 impl Bridge {
-    fn new(enabled: bool) -> io::Result<Self> {
+    fn new(listen: bool) -> io::Result<Self> {
         let formats = Formats::new()?;
         // SAFETY: this dedicated thread owns OLE and the message-only window.
         unsafe { OleInitialize(None) }.map_err(io::Error::other)?;
@@ -243,7 +275,7 @@ impl Bridge {
         let bridge = Self {
             hwnd,
             formats,
-            enabled,
+            listen,
             seen: Clipboard::sequence(),
             last_automatic: None,
             current: None,
@@ -251,7 +283,7 @@ impl Bridge {
         };
         // SAFETY: notifications wake the STA. The sequence is checked even if
         // multiple notifications arrive at once, or another app delays rendering.
-        if unsafe { AddClipboardFormatListener(hwnd) } == 0 {
+        if listen && unsafe { AddClipboardFormatListener(hwnd) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(bridge)
@@ -267,16 +299,7 @@ impl Bridge {
                 let result = match commands.try_recv() {
                     Err(TryRecvError::Disconnected) => return None,
                     Err(TryRecvError::Empty) => break,
-                    Ok(Command::Enabled(enabled, baseline)) => {
-                        if enabled != self.enabled {
-                            self.enabled = enabled;
-                            self.seen = baseline;
-                            self.last_automatic = None;
-                        }
-                        Ok(())
-                    }
                     Ok(Command::Stop(ack)) => return Some(ack),
-                    Ok(Command::Share(seq)) => self.capture(seq, true, events),
                     Ok(Command::Write(output, expected)) => self.write(output, expected),
                     Ok(Command::Clear) => self.release(false),
                 };
@@ -285,16 +308,13 @@ impl Bridge {
                 }
             }
             let seq = Clipboard::sequence();
-            if self.enabled && self.seen != seq && seq != 0 {
-                if let Err(error) = self.capture(seq, false, events) {
-                    // Another app can hold the clipboard for several frames.
-                    if error.kind() != ErrorKind::WouldBlock {
-                        self.seen = seq;
-                        let _ = events.send(Event::Error(format!("读取剪贴板失败，{error}")));
-                    }
-                }
-            } else if !self.enabled {
+            if self.listen && self.seen != seq && seq != 0
+                && let Err(error) = self.capture(seq, events)
+                // Another app can hold the clipboard for several frames.
+                && error.kind() != ErrorKind::WouldBlock
+            {
                 self.seen = seq;
+                let _ = events.send(Event::Error(format!("读取剪贴板失败，{error}")));
             }
         }
     }
@@ -329,31 +349,19 @@ impl Bridge {
         unsafe { GetClipboardOwner() == self.hwnd }
     }
 
-    fn capture(&mut self, seq: u32, manual: bool, events: &Sender<Event>) -> io::Result<()> {
+    fn capture(&mut self, seq: u32, events: &Sender<Event>) -> io::Result<()> {
         if self.owns_native() || self.owns_virtual() {
             self.seen = seq;
-            return if manual {
-                Err(invalid("此内容已在 SyncClip 记录中"))
-            } else {
-                Ok(())
-            };
+            return Ok(());
         }
         self.current = None;
         let lock = Open::acquire(self.hwnd)?;
         if seq == 0 || seq != Clipboard::sequence() {
-            return if manual {
-                Err(invalid("剪贴板已变化，请重新分享"))
-            } else {
-                Ok(())
-            };
+            return Ok(());
         }
         if lock.private(&self.formats) {
             self.seen = Clipboard::sequence();
-            return if manual {
-                Err(invalid("来源应用已禁止同步或保留历史"))
-            } else {
-                Ok(())
-            };
+            return Ok(());
         }
         let raw = lock.read(&self.formats)?;
         // Delayed rendering can increment the sequence while the lock is held.
@@ -363,24 +371,18 @@ impl Bridge {
         if let Some(raw) = raw {
             let content = raw.decode()?;
             events
-                .send(Event::Captured {
-                    content,
-                    sequence,
-                    manual,
-                })
+                .send(Event::Captured(content))
                 .map_err(|_| disconnected())?;
-        } else if manual {
-            return Err(invalid("请先复制文字、图片或本地文件"));
         }
         Ok(())
     }
 
-    fn write(&mut self, output: Output, expected: Option<u32>) -> io::Result<()> {
+    fn write(&mut self, output: Output, automatic: Option<AutomaticWrite>) -> io::Result<()> {
         let observed = Clipboard::sequence();
-        if let Some(expected) = expected
-            && (!self.enabled
+        if let Some(request) = &automatic
+            && (request.cancelled()
                 || !allow_remote(
-                    expected,
+                    request.sequence,
                     observed,
                     self.seen,
                     self.last_automatic,
@@ -389,7 +391,11 @@ impl Bridge {
         {
             return Ok(());
         }
-        let stale = || expected.is_some() && observed != Clipboard::sequence();
+        let stale = || {
+            automatic
+                .as_ref()
+                .is_some_and(|request| request.cancelled() || observed != Clipboard::sequence())
+        };
         match output {
             Output::Content(content) => {
                 let data = render(content, self.formats.png)?;
@@ -432,7 +438,7 @@ impl Bridge {
                 }
             }
         }
-        self.last_automatic = expected;
+        self.last_automatic = automatic.map(|request| request.sequence);
         Ok(())
     }
 }
@@ -838,6 +844,30 @@ fn render(content: Content, png: u32) -> io::Result<Vec<(u32, Block)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_modes_cancels_old_automatic_writes_only() -> io::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let mut clip = Clipboard {
+            tx,
+            auto_writes: Arc::new(()),
+        };
+        let text = || Output::Content(Content::Text("测试".into()));
+        clip.write(text(), Some(5))?;
+        clip.write(text(), None)?;
+        clip.cancel_auto_writes();
+        clip.write(text(), Some(5))?;
+        let Command::Write(_, Some(old)) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(old.cancelled());
+        assert!(matches!(rx.try_recv(), Ok(Command::Write(_, None))));
+        let Command::Write(_, Some(new)) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(!new.cancelled());
+        Ok(())
+    }
 
     #[test]
     fn remote_writes_respect_new_local_copies_and_queue_order() {

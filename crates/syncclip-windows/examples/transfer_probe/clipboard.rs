@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 };
 
 pub fn serve(source: Session, stop: Receiver<()>) -> Result<()> {
-    let (bridge, events) = Clipboard::start(false)?;
+    let (bridge, events) = Clipboard::write_only()?;
     if stop.try_recv() == Err(TryRecvError::Empty) {
         bridge.write(
             Output::Virtual(vec![("项目素材.bin".to_owned(), source)]),

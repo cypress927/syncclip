@@ -8,7 +8,8 @@ pub struct View {
     pub address: String,
     pub group: String,
     pub code: String,
-    pub enabled: bool,
+    /// Only controls whether a live peer record replaces the OS clipboard.
+    pub auto_apply: bool,
     pub peers: Vec<PeerView>,
     pub records: Vec<RecordView>,
     pub cache_bytes: u64,
@@ -61,12 +62,11 @@ pub struct FileView {
 
 #[derive(Debug)]
 pub enum Action {
-    Share,
     ShareFiles(Vec<PathBuf>),
     /// Optional selected substring of the record's text.
     Copy(String, Option<String>),
     Transfer(String, usize, Control),
-    Integrate(bool),
+    SetAutoApply(bool),
     Join(String),
     Decide(String, bool),
     Leave,

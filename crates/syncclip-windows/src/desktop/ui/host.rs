@@ -15,7 +15,6 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::{
-            Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_V},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -62,10 +61,6 @@ pub fn set_startup(enabled: bool) -> io::Result<()> {
 // Hidden winit windows may not paint. Deliver visibility changes directly to
 // this window's UI thread rather than waiting for the next egui update.
 static WAKE: OnceLock<u32> = OnceLock::new();
-thread_local! {
-    // Only the panel's UI thread receives WM_KEYDOWN. No global keyboard hook.
-    static MANUAL_PASTE: std::cell::RefCell<Option<Sender<Action>>> = const { std::cell::RefCell::new(None) };
-}
 const REVEAL: usize = 1;
 const TOGGLE: usize = 2;
 const QUIT: usize = 3;
@@ -82,28 +77,6 @@ unsafe extern "system" fn window_proc(
     unsafe {
         if msg == WM_NCDESTROY {
             RemoveWindowSubclass(hwnd, Some(window_proc), id);
-        } else if msg == WM_KEYDOWN
-            && wp == usize::from(VK_V)
-            && GetKeyState(i32::from(VK_CONTROL)) < 0
-            && GetKeyState(i32::from(VK_MENU)) >= 0
-            && MANUAL_PASTE
-                .try_with(|slot| {
-                    let Ok(tx) = slot.try_borrow() else {
-                        return false;
-                    };
-                    if let Some(tx) = tx.as_ref() {
-                        if lp & (1 << 30) == 0 {
-                            let _ = tx.send(Action::Share);
-                        }
-                        return true;
-                    }
-                    false
-                })
-                .unwrap_or(false)
-        {
-            // Suppress egui's text-only paste event. The backend reads the
-            // original clipboard formats exactly once, including images/files.
-            return 0;
         } else if msg == WM_SYSCOMMAND && (wp & 0xfff0) == SC_MINIMIZE as usize {
             ShowWindow(hwnd, SW_HIDE);
             return 0;
@@ -152,7 +125,7 @@ pub struct Desktop {
     panel: Panel,
     _actions: Arc<Sender<Action>>,
     sync_item: CheckMenuItem,
-    enabled: Arc<AtomicBool>,
+    auto_apply: Arc<AtomicBool>,
     exiting: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<View>>>,
     stop: Arc<AtomicBool>,
@@ -183,7 +156,7 @@ impl Desktop {
         }
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "打开 SyncClip", true, None);
-        let sync_item = CheckMenuItem::with_id("sync", "接入系统剪贴板", true, false, None);
+        let sync_item = CheckMenuItem::with_id("sync", super::AUTO_APPLY_LABEL, true, false, None);
         let folder = MenuItem::with_id("folder", "打开接收目录", true, None);
         let quit = MenuItem::with_id("quit", "退出 SyncClip", true, None);
         menu.append_items(&[
@@ -193,11 +166,11 @@ impl Desktop {
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
-        let enabled = Arc::new(AtomicBool::new(false));
+        let auto_apply = Arc::new(AtomicBool::new(false));
         let exiting = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let finish = exiting.clone();
-        let integrate = enabled.clone();
+        let current_mode = auto_apply.clone();
         let stopped = stop.clone();
         let ctx = cc.egui_ctx.clone();
         let actions = Arc::new(tx);
@@ -212,7 +185,7 @@ impl Desktop {
             match event.id.as_ref() {
                 "show" => panel.wake(REVEAL),
                 "sync" => {
-                    let _ = tx.send(Action::Integrate(!integrate.load(Ordering::Acquire)));
+                    let _ = tx.send(Action::SetAutoApply(!current_mode.load(Ordering::Acquire)));
                 }
                 "folder" => {
                     let _ = tx.send(Action::OpenFolder);
@@ -246,13 +219,13 @@ impl Desktop {
             .with_icon(Icon::from_rgba(logo.rgba.clone(), logo.width, logo.height)?)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("SyncClip · 单击打开或收起")
+            .with_tooltip("SyncClip · 本机复制自动共享给群组")
             .build()?;
         let latest = Arc::new(Mutex::new(None));
         let stopped = stop.clone();
         let inbox = latest.clone();
         let ctx = cc.egui_ctx.clone();
-        let integrate = enabled.clone();
+        let current_mode = auto_apply.clone();
         let listener = thread::Builder::new()
             .name("syncclip-view".into())
             .spawn(move || {
@@ -266,12 +239,14 @@ impl Desktop {
                                 view.reveal != reveal || (current.is_some() && current != invite);
                             reveal = view.reveal;
                             invite = current;
-                            integrate.store(view.enabled, Ordering::Release);
+                            let mode_changed = current_mode.swap(view.auto_apply, Ordering::AcqRel)
+                                != view.auto_apply;
                             *inbox.lock().unwrap() = Some(view);
                             if wake {
                                 panel.wake(REVEAL);
                             }
-                            if wake || panel.visible() {
+                            // The tray check mark also needs the persisted mode on hidden startup.
+                            if wake || mode_changed || panel.visible() {
                                 ctx.request_repaint();
                             }
                         }
@@ -285,7 +260,7 @@ impl Desktop {
             _actions: actions,
             panel,
             sync_item,
-            enabled,
+            auto_apply,
             exiting,
             latest,
             listener: Some(listener),
@@ -294,7 +269,7 @@ impl Desktop {
     }
 
     pub fn latest(&self) -> Option<View> {
-        let enabled = self.enabled.load(Ordering::Acquire);
+        let enabled = self.auto_apply.load(Ordering::Acquire);
         if enabled != self.sync_item.is_checked() {
             self.sync_item.set_checked(enabled);
         }
@@ -303,14 +278,6 @@ impl Desktop {
     pub fn exiting(&self) -> bool {
         self.exiting.load(Ordering::Acquire)
     }
-    pub fn allow_manual_paste(&self, enabled: bool) {
-        MANUAL_PASTE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.is_some() != enabled {
-                *slot = enabled.then(|| (*self._actions).clone());
-            }
-        });
-    }
     pub fn hide(&self) {
         // SAFETY: called on the owner thread before the window is closed.
         unsafe { ShowWindow(self.panel.0 as HWND, SW_HIDE) };
@@ -318,7 +285,6 @@ impl Desktop {
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
-        self.allow_manual_paste(false);
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.listener.take() {
             let _ = thread.join();

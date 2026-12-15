@@ -148,6 +148,7 @@ impl App {
     }
     fn join(&mut self, ui: &mut Ui) {
         ui.label("输入另一台电脑上的 4 位邀请码。对方确认后，本机将退出当前群组并加入新群组。");
+        ui.label(small("加入后，本机新复制的内容会自动共享给新群组。"));
         ui.add_space(5.);
         ui.label(small("邀请码"));
         let edit = ui.add(
@@ -288,16 +289,16 @@ impl App {
     }
     fn settings(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("接入系统剪贴板").size(15.).strong());
+            ui.label(RichText::new(AUTO_APPLY_LABEL).size(15.).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if toggle(ui, self.model.enabled).clicked() {
-                    self.send(Action::Integrate(!self.model.enabled));
+                if toggle(ui, self.model.auto_apply).clicked() {
+                    self.send(Action::SetAutoApply(!self.model.auto_apply));
                 }
             });
         });
-        ui.label(small("开启后，本机新复制的文字、图片和文件信息会自动共享给同组设备。其他设备的新内容也会写入本机剪贴板。"));
+        ui.label(small("开启后，其他设备新复制的内容可在本机直接粘贴。关闭后，其他设备的新内容只显示在记录中，不会覆盖本机剪贴板。"));
         ui.label(
-            RichText::new("剪贴板可能含密码等敏感信息，请只与可信设备组队。")
+            RichText::new("无论开关状态如何，本机新复制的内容都会共享给群组，可能包含密码等敏感信息。请只加入可信群组。")
                 .color(AMBER)
                 .size(12.5),
         );
@@ -358,7 +359,7 @@ impl App {
                     .color(GREEN),
             );
         }
-        ui.label(small("允许后，这台设备可以接收群组中新分享的内容。"));
+        ui.label(small("允许后，这台设备也会收到本机新复制的内容。"));
         ui.add_space(7.);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             for accept in [true, false] {

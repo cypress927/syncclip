@@ -9,6 +9,170 @@ use syncclip_core::{
 use syncclip_windows::{VirtualFileFormats, transfer_objects};
 use windows::Win32::System::{Com::FORMATETC, Ole::ReleaseStgMedium};
 
+// Exercise both devices' real event loops and storage without touching the
+// desktop clipboard. A sequence marks automatic writes, None marks user copies.
+#[derive(Default)]
+struct TestClipboard(Vec<(Output, Option<u32>)>);
+impl ClipboardTarget for TestClipboard {
+    fn sequence(&self) -> u32 {
+        23
+    }
+    fn write(&mut self, output: Output, expected: Option<u32>) -> io::Result<()> {
+        self.0.push((output, expected));
+        Ok(())
+    }
+    fn cancel_auto_writes(&mut self) {}
+    fn clear(&self) -> io::Result<()> {
+        panic!("a mode change must never clear the clipboard")
+    }
+    fn shutdown(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type Device = Engine<TestClipboard>;
+fn device(root: &Path, name: &str) -> io::Result<(Device, Sender<ClipEvent>)> {
+    let dir = root.join(name);
+    let sources = Sources::default();
+    let serve = sources.clone();
+    let network = Network::start_loopback(&dir.join("network"), name.into(), move |g, k, p, b| {
+        serve.read(g, k, p, b)
+    })?;
+    let (tx, rx) = mpsc::channel();
+    let cache = dir.join("Files");
+    let app = Engine::with_services(dir, cache, sources, network, (TestClipboard::default(), rx))?;
+    Ok((app, tx))
+}
+
+fn until(
+    a: &mut Device,
+    b: &mut Device,
+    done: impl Fn(&Device, &Device) -> bool,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !done(a, b) {
+        a.poll()?;
+        b.poll()?;
+        assert!(
+            Instant::now() < deadline,
+            "device events timed out: {:?} {:?}",
+            a.view.notice,
+            b.view.notice
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_and_auto_devices_both_share_but_only_auto_applies_live_records() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, local_a) = device(root.path(), "A")?;
+    let (mut b, local_b) = device(root.path(), "B")?;
+    assert!(!a.view.auto_apply && !b.view.auto_apply);
+    a.action(Action::SetAutoApply(true))?;
+    let origin = a.net.snapshot();
+    b.action(Action::Join(format!(
+        "{}@127.0.0.1:{}",
+        origin.code, origin.port
+    )))?;
+    until(&mut a, &mut b, |a, _| a.view.invitation.is_some())?;
+    let token = a.view.invitation.as_ref().unwrap().id.clone();
+    a.action(Action::Decide(token, true))?;
+    until(&mut a, &mut b, |a, b| {
+        b.view.group == a.view.group
+            && [a, b]
+                .iter()
+                .all(|d| d.net.snapshot().members.iter().any(|p| p.online))
+    })?;
+
+    // B has never enabled automatic writes, yet its local copy reaches A.
+    local_b
+        .send(ClipEvent::Captured(Content::Text("来自 B".into())))
+        .unwrap();
+    until(&mut a, &mut b, |a, _| !a.entries.is_empty())?;
+    assert!(
+        matches!(&a.clip.0[..], [(Output::Content(Content::Text(s)), Some(23))] if s == "来自 B")
+    );
+    assert_eq!(a.entries[0].view.id, b.entries[0].view.id);
+    assert!(b.entries[0].view.local && !a.entries[0].view.local);
+
+    // Let the manual receiver have no recent-copy guard to mask a faulty toggle.
+    b.last_local = None;
+    local_a
+        .send(ClipEvent::Captured(Content::Text("来自 A".into())))
+        .unwrap();
+    until(&mut a, &mut b, |_, b| b.entries.len() == 2)?;
+    assert!(b.clip.0.is_empty());
+    let id = b
+        .entries
+        .iter()
+        .find(|e| !e.record.local)
+        .unwrap()
+        .view
+        .id
+        .clone();
+    b.action(Action::Copy(id, None))?;
+    assert!(matches!(&b.clip.0[..], [(Output::Content(Content::Text(s)), None)] if s == "来自 A"));
+
+    // Prepare a file in automatic mode, then switch off before publishing it.
+    let path = root.path().join("测试.bin");
+    fs::write(&path, b"shared bytes")?;
+    a.queue(Content::Files(vec![path]))?;
+    a.action(Action::SetAutoApply(false))?;
+    until(&mut a, &mut b, |_, b| b.entries.len() == 3)?;
+    assert_eq!(b.clip.0.len(), 1);
+    let file = b.entries.iter().find(|e| !e.view.files.is_empty()).unwrap();
+    let file_id = file.view.id.clone();
+    let key = file.view.files[0].digest;
+    assert_eq!(b.jobs.inspect(&key)?.0.state, State::Remote);
+    b.action(Action::Copy(file_id, None))?;
+    assert!(matches!(b.clip.0.last(), Some((Output::Virtual(_), None))));
+    assert_eq!(b.jobs.inspect(&key)?.0.state, State::Remote);
+    assert_eq!(a.history.load()?.0.len(), 3);
+    assert_eq!(b.history.load()?.0.len(), 3);
+    a.stop();
+    b.stop();
+    Ok(())
+}
+
+#[test]
+fn toggling_and_restarting_never_replays_history_or_offline_records() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut app, _) = device(root.path(), "接收端")?;
+    let group = app.view.group.clone();
+    let deliver = |app: &mut Device, text: &str, live| {
+        app.receive(LanEvent::Record {
+            group: group.clone(),
+            name: "对端".into(),
+            source: "peer".into(),
+            data: Message::prepare(Content::Text(text.into()), 1)?
+                .0
+                .encode()?,
+            live,
+        })
+    };
+    deliver(&mut app, "手动模式收到", true)?;
+    app.action(Action::SetAutoApply(true))?;
+    deliver(&mut app, "离线补齐", false)?;
+    assert!(app.clip.0.is_empty());
+    app.stop();
+    drop(app);
+    let (mut app, _) = device(root.path(), "接收端")?;
+    assert!(app.view.auto_apply);
+    assert_eq!(app.entries.len(), 2);
+    assert!(app.clip.0.is_empty());
+    deliver(&mut app, "新内容", true)?;
+    app.action(Action::SetAutoApply(false))?;
+    deliver(&mut app, "只进记录", true)?;
+    assert_eq!(app.entries.len(), 4);
+    assert!(
+        matches!(&app.clip.0[..], [(Output::Content(Content::Text(s)), Some(23))] if s == "新内容")
+    );
+    app.stop();
+    Ok(())
+}
+
 #[test]
 fn full_text_and_png_roundtrip_preserves_output_type() -> io::Result<()> {
     let dir = tempfile::tempdir()?;

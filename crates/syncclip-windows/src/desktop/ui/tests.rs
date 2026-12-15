@@ -90,6 +90,9 @@ impl Render {
     }
     fn click(&mut self, name: &str) {
         let pos = self.find(name).center();
+        self.click_at(pos);
+    }
+    fn click_at(&mut self, pos: egui::Pos2) {
         for pressed in [true, false] {
             self.draw(vec![
                 egui::Event::PointerMoved(pos),
@@ -189,22 +192,63 @@ fn stale_sources_hide_pull_and_shared_tasks_have_one_confirmation() {
 }
 
 #[test]
-fn manual_paste_never_shares_search_input_or_duplicates_integration() {
-    let mut render = Render::new();
-    render.app.receive(view(State::Remote));
-    render.layout();
-    render.draw(vec![egui::Event::Paste("内容".to_owned())]);
-    assert!(matches!(render.events.try_recv(), Ok(Action::Share)));
-    render.click("搜索文字、文件名或设备");
-    render.draw(vec![egui::Event::Paste("工作站".to_owned())]);
-    assert_eq!(render.app.search, "工作站");
-    assert!(render.events.try_recv().is_err());
-    let mut v = view(State::Remote);
-    v.enabled = true;
-    render.app.receive(v);
-    render.click("全部记录");
-    render.draw(vec![egui::Event::Paste("内容".to_owned())]);
-    assert!(render.events.try_recv().is_err());
+fn paste_only_edits_inputs_and_drag_drop_still_shares_files_in_both_modes() {
+    for auto_apply in [false, true] {
+        let mut render = Render::new();
+        render.app.receive(View {
+            auto_apply,
+            ..view(State::Remote)
+        });
+        render.layout();
+        render.draw(vec![egui::Event::Paste("内容".to_owned())]);
+        assert!(render.app.search.is_empty());
+        render.click("搜索文字、文件名或设备");
+        render.draw(vec![egui::Event::Paste("工作站".to_owned())]);
+        assert_eq!(render.app.search, "工作站");
+        assert!(render.events.try_recv().is_err());
+
+        let file = std::path::PathBuf::from("说明.txt");
+        let _ = render.ctx.run(
+            RawInput {
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(file.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            |ctx| render.app.paint(ctx),
+        );
+        assert!(
+            matches!(render.events.try_recv(), Ok(Action::ShareFiles(paths)) if paths == [file])
+        );
+        assert!(render.events.try_recv().is_err());
+    }
+}
+
+#[test]
+fn header_explains_both_directions_and_opens_the_same_setting() {
+    for (auto_apply, status) in [
+        (false, "其他设备的内容需手动复制"),
+        (true, "其他设备的内容可直接粘贴"),
+    ] {
+        let mut render = Render::new();
+        render.app.receive(View {
+            auto_apply,
+            ..Default::default()
+        });
+        let sharing = render.find("本机复制自动共享给群组");
+        assert!(sharing.left() > render.find("剪贴板").right());
+        assert!(sharing.right() < render.find(status).left());
+        render.click(status);
+        let label = render.find(AUTO_APPLY_LABEL);
+        assert!(render.find("完成").bottom() < 554.);
+        // The switch is 40 points wide and right-aligned in the 424-point dialog.
+        render.click_at(pos2(label.left() + 404., label.center().y));
+        assert!(
+            matches!(render.events.try_recv(), Ok(Action::SetAutoApply(value)) if value != auto_apply)
+        );
+        assert!(render.events.try_recv().is_err());
+    }
 }
 
 #[test]

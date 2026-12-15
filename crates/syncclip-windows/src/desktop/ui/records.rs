@@ -43,7 +43,7 @@ fn preview_text(text: &str, full: bool) -> &str {
     text
 }
 
-fn empty(ui: &mut Ui, blank: bool, enabled: bool) {
+fn empty(ui: &mut Ui, blank: bool, auto_apply: bool) {
     let height = ui.available_height();
     ui.add_space(((height - 178.) * 0.42).max(2.));
     ui.vertical_centered(|ui| {
@@ -100,18 +100,20 @@ fn empty(ui: &mut Ui, blank: bool, enabled: bool) {
         );
         ui.add_space(1.);
         ui.label(
-            RichText::new(if !blank {
-                "试试其他分类或搜索词"
-            } else if enabled {
-                "在任一已接入的设备上复制，记录会显示在这里。"
+            RichText::new(if blank {
+                "在任一群组设备上复制，或将文件拖到这里。"
             } else {
-                "分享当前剪贴板，或将文件拖到这里。"
+                "试试其他分类或搜索词"
             })
             .color(MUTED)
             .size(14.),
         );
-        if blank && !enabled {
-            ui.label(small("在设置中接入系统剪贴板，可自动同步新复制的内容。"));
+        if blank {
+            ui.label(small(if auto_apply {
+                "其他设备复制后，在本机按 Ctrl+V 即可粘贴。"
+            } else {
+                "要粘贴其他设备的内容，请先在记录中点击「复制」或「复制引用」。"
+            }));
         }
     });
 }
@@ -132,7 +134,7 @@ impl App {
             empty(
                 ui,
                 model.records.is_empty() && needle.is_empty() && self.filter == Filter::All,
-                model.enabled,
+                model.auto_apply,
             );
             return;
         }

@@ -21,6 +21,8 @@ use std::{
 use style::*;
 use syncclip_core::transfers::State;
 
+const AUTO_APPLY_LABEL: &str = "自动同步到系统剪贴板";
+
 pub fn run(
     rx: Receiver<View>,
     tx: Sender<Action>,
@@ -347,17 +349,17 @@ impl App {
         p.text(
             pos2(rect.right() - 8., rect.center().y),
             Align2::RIGHT_CENTER,
-            if model.enabled {
-                "已接入"
+            if model.auto_apply {
+                "自动模式"
             } else {
                 "手动模式"
             },
             FontId::proportional(12.),
-            if model.enabled { GREEN } else { MUTED },
+            if model.auto_apply { GREEN } else { MUTED },
         );
         if response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("接入系统剪贴板和开机自启")
+            .on_hover_text("系统剪贴板同步、开机自启和文件缓存")
             .clicked()
         {
             self.modal = Some(Modal::Settings);
@@ -368,26 +370,19 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("剪贴板").size(24.).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !self.model.enabled && button(ui, "分享当前剪贴板", 138., GREEN).clicked()
+                let status = if self.model.auto_apply {
+                    "其他设备的内容可直接粘贴"
+                } else {
+                    "其他设备的内容需手动复制"
+                };
+                if link(ui, status, GREEN)
+                    .on_hover_text("设置其他设备的内容是否自动写入本机系统剪贴板")
+                    .clicked()
                 {
-                    self.send(Action::Share);
+                    self.modal = Some(Modal::Settings);
                 }
-                if self.model.enabled {
-                    let r = ui
-                        .add(
-                            egui::Label::new(RichText::new("已接入系统剪贴板").color(GREEN))
-                                .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().circle_filled(
-                        pos2(r.rect.left() - 11., r.rect.center().y),
-                        4.,
-                        GREEN,
-                    );
-                    if r.clicked() {
-                        self.modal = Some(Modal::Settings);
-                    }
-                }
+                ui.label(small("·"));
+                ui.label(small("本机复制自动共享给群组"));
             });
         });
         ui.add_space(8.);
@@ -546,16 +541,10 @@ impl eframe::App for Window {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         self.panel.paint(ctx);
-        self.host.allow_manual_paste(self.panel.manual_paste(ctx));
     }
 }
 
 impl App {
-    fn manual_paste(&self, ctx: &Context) -> bool {
-        self.modal.is_none()
-            && !self.model.enabled
-            && !ctx.memory(|m| m.has_focus(Id::new("history-search")))
-    }
     fn paint(&mut self, ctx: &Context) {
         if self.modal.is_none() {
             let paths: Vec<_> = ctx.input(|i| {
@@ -567,11 +556,6 @@ impl App {
             });
             if !paths.is_empty() {
                 self.send(Action::ShareFiles(paths));
-            }
-            if self.manual_paste(ctx)
-                && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
-            {
-                self.send(Action::Share);
             }
             if let Some((id, selection)) = &self.selected
                 && ctx.input_mut(|i| {
