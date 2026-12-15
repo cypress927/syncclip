@@ -1,0 +1,5 @@
+/target/
+**/target/
+/.syncclip-demo/
+/dist/
+/Files/

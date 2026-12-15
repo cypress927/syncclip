@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/syncclip-core", "crates/syncclip-windows"]
+resolver = "3"
